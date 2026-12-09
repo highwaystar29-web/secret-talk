@@ -263,6 +263,8 @@ function sendRoster(){
 }
 
 function becomeHost(p){
+  if(p._hosted) return;   // 'open' fires again after reconnect(); register handlers only once
+  p._hosted = true;
   role = 'host'; me.id = p.id;
   members.clear(); members.set(p.id, me.name);
   renderMembers([me.name]);
