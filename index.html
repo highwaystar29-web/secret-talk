@@ -82,6 +82,16 @@ header .grow{flex:1}
 #typing{font-size:.8rem;color:var(--muted);padding:2px 4px 6px}
 .bubble.imgb{padding:4px}
 .bubble img{display:block;max-width:100%;max-height:260px;border-radius:10px;cursor:zoom-in}
+#callbar{display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--line);flex-wrap:wrap;font-size:.8rem}
+#callbar .btn{padding:5px 12px;font-size:.8rem}
+#callbar .btn.on{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+#callers{color:var(--ok);min-width:0;overflow-wrap:anywhere}
+.voice{display:flex;align-items:center;gap:10px;min-width:170px}
+.vplay{width:32px;height:32px;border-radius:50%;border:1.5px solid currentColor;background:transparent;color:inherit;padding:0;font-size:.8rem;flex-shrink:0}
+.vbar{flex:1;height:4px;border-radius:2px;background:rgba(127,127,127,.35);overflow:hidden}
+.vbar i{display:block;height:100%;width:0;background:currentColor}
+.vtime{font-size:.75rem;font-variant-numeric:tabular-nums;white-space:nowrap}
+form#composer button.attach.on{background:var(--err);color:#fff;border-color:var(--err)}
 #viewer{position:fixed;inset:0;background:rgba(0,0,0,.88);display:flex;align-items:center;justify-content:center;padding:16px;z-index:50;cursor:zoom-out}
 #viewer img{max-width:100%;max-height:100%;object-fit:contain}
 form#composer button.attach{background:var(--surface);color:var(--fg);border:1px solid var(--line);padding:0 14px;font-weight:400}
@@ -96,7 +106,7 @@ form#composer button{background:var(--accent);color:var(--on-accent);border:0;bo
 
 <section id="setup">
   <h1>シークレットトーク</h1>
-  <p class="lead">サーバーを持たない、部屋の合言葉を知っている人だけのテキストチャット。</p>
+  <p class="lead">サーバーを持たない、部屋の合言葉を知っている人だけのチャット。文字・画像・音声が送れます。</p>
   <div class="field">
     <label for="name">ニックネーム</label>
     <input id="name" maxlength="20" autocomplete="nickname" placeholder="好きな名前を入力">
@@ -125,6 +135,7 @@ form#composer button{background:var(--accent);color:var(--on-accent);border:0;bo
   </div>
   <button class="btn primary" id="enter" type="button">入室する</button>
   <p class="note">同じ合言葉を入れた人どうしがつながります。最初に入った人が部屋の中継役になり、その人が抜けると残った人から自動で引き継ぎます。メッセージはどのサーバーにも保存されず、履歴はこの端末にだけ残ります。</p>
+  <p class="note">通話と録音はマイクを使うため、https のURLで開いたときだけ使えます。通話はイヤホンを使うとエコーが出にくくなります。</p>
   <p class="note" id="ver"></p>
 </section>
 
@@ -137,10 +148,17 @@ form#composer button{background:var(--accent);color:var(--on-accent);border:0;bo
     <button class="btn" id="leave" type="button">退室</button>
   </header>
   <div id="members"></div>
+  <div id="callbar">
+    <button class="btn" id="callBtn" type="button">通話に参加</button>
+    <button class="btn" id="muteBtn" type="button" hidden>ミュート</button>
+    <span id="callers"></span>
+  </div>
   <div id="log" aria-live="polite"></div>
   <div id="typing" hidden>入力中…</div>
   <form id="composer" autocomplete="off">
     <button type="button" class="attach" id="attach" aria-label="画像を送る">画像</button>
+    <button type="button" class="attach" id="rec" aria-label="ボイスメッセージを録音">録音</button>
+    <button type="button" class="attach" id="recCancel" aria-label="録音をやめる" hidden>×</button>
     <input id="text" maxlength="2000" placeholder="メッセージを入力" aria-label="メッセージ">
     <button type="submit">送信</button>
   </form>
@@ -151,7 +169,7 @@ form#composer button{background:var(--accent);color:var(--on-accent);border:0;bo
 
 <script>
 const PREFIX = 'hisohiso-v1-';
-const VERSION = '12/09-6';
+const VERSION = '12/10-1';
 const $ = id => document.getElementById(id);
 let peer = null, role = null, hostConn = null, hostId = '', room = '';
 let leaving = false, retryTimer = null;
@@ -201,6 +219,8 @@ function addEl(m){
       im.onload = () => { if(stick || mine) log.scrollTop = log.scrollHeight; };
       im.onclick = () => openViewer(m.data);
       b.appendChild(im);
+    } else if(m.t === 'aud'){
+      b.appendChild(audioPlayer(m.data, m.dur));
     } else b.textContent = m.text;
     const col = document.createElement('div'); col.className = 'col'; col.append(who, b);
     if(mine) el.append(col); else el.append(avatarEl(m.av, m.from), col);
@@ -209,8 +229,9 @@ function addEl(m){
   if(stick || m.fid === me.id) log.scrollTop = log.scrollHeight;
 }
 function show(m){
-  if((m.t === 'msg' || m.t === 'img') && typeof m.mid === 'string' && !firstTime(seenMids, m.mid)) return;
-  if(m.t === 'msg' || m.t === 'img') clearTyper(m.fid);
+  const chat = m.t === 'msg' || m.t === 'img' || m.t === 'aud';
+  if(chat && typeof m.mid === 'string' && !firstTime(seenMids, m.mid)) return;
+  if(chat) clearTyper(m.fid);
   addEl(m);
   if(m.t === 'msg'){
     try{
@@ -249,6 +270,7 @@ function renderMembers(list){ $('members').textContent = '参加中 ' + list.len
 /* ---------- networking ---------- */
 function teardown(){
   clearTimeout(retryTimer);
+  resetCall();
   const old = peer; peer = null;
   hostConn = null; role = null; conns.clear(); members.clear(); avatars.clear(); clearAllTypers();
   if(old){ try{ old.destroy(); }catch(e){} }
@@ -285,6 +307,7 @@ function becomeHost(p){
   renderMembers([me.name]);
   setStatus('接続中(あなたが中継役)', 'ok');
   p.on('disconnected', () => { try{ p.reconnect(); }catch(e){} });
+  p.on('call', onHostCall);
   p.on('connection', c => {
     c.on('data', d => {
       if(!d || typeof d !== 'object') return;
@@ -294,6 +317,10 @@ function becomeHost(p){
         avatars.set(c.peer, cleanAv(d.av));
         emit({ t:'sys', text: members.get(c.peer) + ' が入室しました', ts: Date.now() });
         sendRoster();
+        announceCallers();
+      } else if(d.t === 'aud' && members.has(c.peer)){
+        if(!okAud(d.data) || isDupIn(c.peer, d.mid)) return;
+        emit({ t:'aud', mid:midOf(d.mid), fid:c.peer, from:members.get(c.peer), av:avatars.get(c.peer), data:d.data, dur:Math.max(1, Math.min(35, Math.round(Number(d.dur) || 1))), ts:Date.now() });
       } else if(d.t === 'img' && members.has(c.peer)){
         if(!okImg(d.data) || isDupIn(c.peer, d.mid)) return;
         emit({ t:'img', mid:midOf(d.mid), fid:c.peer, from:members.get(c.peer), av:avatars.get(c.peer), data:d.data, ts:Date.now() });
@@ -309,6 +336,7 @@ function becomeHost(p){
     c.on('close', () => {
       if(!members.has(c.peer)) return;
       const n = members.get(c.peer);
+      dropCaller(c.peer);
       members.delete(c.peer); conns.delete(c.peer); avatars.delete(c.peer); clearTyper(c.peer);
       emit({ t:'sys', text: n + ' が退室しました', ts: Date.now() });
       sendRoster();
@@ -341,6 +369,8 @@ function joinAsGuest(){
       if(!d || typeof d !== 'object') return;
       if(d.t === 'roster' && Array.isArray(d.list)) renderMembers(d.list.map(x => clean(x, 20)));
       else if(d.t === 'typing' && d.fid) typingFrom(d.fid);
+      else if(d.t === 'callers' && Array.isArray(d.list)) renderCallers(d.list.map(x => clean(x, 20)));
+      else if(d.t === 'aud' && okAud(d.data)) show(d);
       else if(d.t === 'img' && okImg(d.data)) show(d);
       else if(d.t === 'msg' || d.t === 'sys') show(d);
     });
@@ -356,6 +386,230 @@ function hostLost(){
   if(leaving) return;
   localSys('中継役との接続が切れました。再接続します…');
   retryLater();
+}
+
+/* ---------- microphone helpers ---------- */
+function micOk(){
+  if(!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){
+    toast('マイクを使うには、https のURLで開いてください'); return false;
+  }
+  return true;
+}
+function micError(e){
+  toast(e && e.name === 'NotAllowedError' ? 'マイクが許可されていません。ブラウザの設定で許可してください' : 'マイクを使えませんでした');
+}
+function connected(){ return role === 'host' || (role === 'guest' && hostConn && hostConn.open); }
+function fmt(sec){ sec = Math.max(0, Math.round(sec)); return Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0'); }
+
+/* ---------- voice messages ---------- */
+const MAX_REC = 30;
+let rec = null, nowPlaying = null;
+function okAud(s){ return typeof s === 'string' && s.length < 800000 && /^data:audio\/(webm|mp4|ogg|mpeg|aac|x-m4a);base64,/.test(s); }
+function audioPlayer(data, dur){
+  const total = Math.max(1, Math.min(35, Number(dur) || 1));
+  const wrap = document.createElement('div'); wrap.className = 'voice';
+  const btn = document.createElement('button'); btn.type = 'button'; btn.className = 'vplay'; btn.textContent = '▶'; btn.setAttribute('aria-label', '再生');
+  const bar = document.createElement('div'); bar.className = 'vbar'; const fill = document.createElement('i'); bar.appendChild(fill);
+  const lab = document.createElement('span'); lab.className = 'vtime'; lab.textContent = fmt(total);
+  const a = new Audio(); a.preload = 'metadata'; a.src = data;
+  btn.onclick = () => {
+    if(!a.paused){ a.pause(); return; }
+    if(nowPlaying && nowPlaying !== a) nowPlaying.pause();
+    nowPlaying = a;
+    a.play().catch(() => toast('再生できませんでした'));
+  };
+  a.onplay = () => { btn.textContent = '■'; btn.setAttribute('aria-label', '停止'); };
+  a.onpause = () => { btn.textContent = '▶'; btn.setAttribute('aria-label', '再生'); };
+  a.ontimeupdate = () => { fill.style.width = Math.min(100, a.currentTime / total * 100) + '%'; lab.textContent = fmt(a.currentTime) + ' / ' + fmt(total); };
+  a.onended = () => { btn.textContent = '▶'; fill.style.width = '0%'; lab.textContent = fmt(total); };
+  wrap.append(btn, bar, lab);
+  return wrap;
+}
+function resetRecUi(){
+  $('rec').textContent = '録音'; $('rec').classList.remove('on'); $('rec').setAttribute('aria-label', 'ボイスメッセージを録音');
+  $('recCancel').hidden = true;
+  $('text').placeholder = 'メッセージを入力';
+}
+async function startRec(){
+  if(rec) return;
+  if(!connected()){ toast('まだ接続できていません'); return; }
+  if(typeof MediaRecorder === 'undefined'){ toast('この端末では録音できません'); return; }
+  if(!micOk()) return;
+  let stream;
+  try{ stream = await navigator.mediaDevices.getUserMedia({ audio:{ echoCancellation:true, noiseSuppression:true } }); }
+  catch(e){ micError(e); return; }
+  const cands = ['audio/webm;codecs=opus', 'audio/mp4', 'audio/webm', 'audio/ogg;codecs=opus'];
+  const mime = cands.find(t => { try{ return MediaRecorder.isTypeSupported(t); }catch(e){ return false; } }) || '';
+  let mr;
+  try{ mr = new MediaRecorder(stream, mime ? { mimeType:mime, audioBitsPerSecond:24000 } : { audioBitsPerSecond:24000 }); }
+  catch(e){ stream.getTracks().forEach(t => t.stop()); toast('この端末では録音できません'); return; }
+  const r = { mr, stream, chunks:[], t0:Date.now(), timer:null, cancel:false, mime:(mr.mimeType || mime || 'audio/webm').split(';')[0] };
+  rec = r;
+  mr.ondataavailable = e => { if(e.data && e.data.size) r.chunks.push(e.data); };
+  mr.onstop = () => finishRec(r);
+  mr.start();
+  $('rec').textContent = '■ 0:00 送信'; $('rec').classList.add('on'); $('rec').setAttribute('aria-label', '録音を止めて送る');
+  $('recCancel').hidden = false;
+  $('text').placeholder = '録音中… ' + MAX_REC + '秒まで';
+  r.timer = setInterval(() => {
+    const s = (Date.now() - r.t0) / 1000;
+    $('rec').textContent = '■ ' + fmt(s) + ' 送信';
+    if(s >= MAX_REC) stopRec(false);
+  }, 250);
+}
+function stopRec(cancel){
+  if(!rec) return;
+  const r = rec; r.cancel = cancel;
+  clearInterval(r.timer);
+  try{ if(r.mr.state !== 'inactive') r.mr.stop(); else finishRec(r); }catch(e){ finishRec(r); }
+}
+function finishRec(r){
+  clearInterval(r.timer);
+  r.stream.getTracks().forEach(t => t.stop());
+  if(rec === r) rec = null;
+  resetRecUi();
+  const dur = (Date.now() - r.t0) / 1000;
+  if(r.cancel || !r.chunks.length) return;
+  if(dur < 0.6){ toast('録音が短すぎます'); return; }
+  const fr = new FileReader();
+  fr.onload = () => sendAudio(String(fr.result), Math.min(MAX_REC, dur));
+  fr.readAsDataURL(new Blob(r.chunks, { type:r.mime }));
+}
+function sendAudio(data, dur){
+  if(!okAud(data)){ toast('録音が大きすぎて送れません'); return; }
+  const d = Math.max(1, Math.round(dur));
+  if(role === 'host') emit({ t:'aud', mid:newMid(), fid:me.id, from:me.name, av:me.av, data, dur:d, ts:Date.now() });
+  else if(role === 'guest' && hostConn && hostConn.open) hostConn.send({ t:'aud', mid:newMid(), data, dur:d });
+  else toast('接続が切れたため送れませんでした');
+}
+
+/* ---------- voice call: the host mixes everyone; each guest hears all the others ---------- */
+let actx = null, hostOut = null, hostSrc = null;
+const callIn = new Map();     // host only: guest peerId -> { call, dest, src, el }
+let myMic = null, myCall = null, inCall = false, muted = false, remoteEl = null;
+
+function ensureCtx(){
+  if(!actx){
+    const AC = window.AudioContext || window.webkitAudioContext;
+    actx = new AC();
+    hostOut = actx.createGain(); hostOut.gain.value = (role === 'host' && inCall) ? 1 : 0;
+    hostOut.connect(actx.destination);
+  }
+  if(actx.state === 'suspended') actx.resume().catch(() => {});
+  return actx;
+}
+function rewire(){
+  if(!actx) return;
+  const nodes = [];
+  if(hostSrc) nodes.push(['host', hostSrc]);
+  callIn.forEach((v, id) => { if(v.src) nodes.push([id, v.src]); });
+  nodes.forEach(([id, n]) => { try{ n.disconnect(); }catch(e){} });
+  nodes.forEach(([id, n]) => {
+    if(id !== 'host') n.connect(hostOut);
+    callIn.forEach((v, other) => { if(other !== id) n.connect(v.dest); });
+  });
+}
+function callerNames(){
+  const l = [];
+  if(inCall && role === 'host') l.push(me.name);
+  callIn.forEach((v, id) => l.push(members.get(id) || '?'));
+  return l;
+}
+function announceCallers(){
+  const l = callerNames();
+  broadcast({ t:'callers', list:l });
+  renderCallers(l);
+}
+function renderCallers(list){ $('callers').textContent = list.length ? '通話中: ' + list.join('、') : ''; }
+function updateCallUi(){
+  $('callBtn').textContent = inCall ? '通話を抜ける' : '通話に参加';
+  $('callBtn').classList.toggle('on', inCall);
+  $('muteBtn').hidden = !inCall;
+  $('muteBtn').textContent = muted ? 'ミュート中' : 'ミュート';
+  $('muteBtn').classList.toggle('on', muted);
+}
+function onHostCall(call){
+  if(!members.has(call.peer)){ try{ call.close(); }catch(e){} return; }
+  ensureCtx();
+  dropCaller(call.peer, false);
+  const entry = { call, dest: actx.createMediaStreamDestination(), src:null, el:null };
+  callIn.set(call.peer, entry);
+  rewire();
+  try{ call.answer(entry.dest.stream); }catch(e){ dropCaller(call.peer); return; }
+  call.on('stream', rs => {
+    if(callIn.get(call.peer) !== entry || entry.src) return;
+    const el = new Audio(); el.muted = true; el.srcObject = rs; el.play().catch(() => {});
+    entry.el = el; entry.src = actx.createMediaStreamSource(rs);
+    rewire();
+  });
+  const gone = () => { if(callIn.get(call.peer) === entry) dropCaller(call.peer); };
+  call.on('close', gone); call.on('error', gone);
+  announceCallers();
+}
+function dropCaller(id, announce = true){
+  const e = callIn.get(id); if(!e) return;
+  callIn.delete(id);
+  try{ e.call.close(); }catch(_){}
+  try{ if(e.src) e.src.disconnect(); }catch(_){}
+  try{ e.dest.disconnect(); }catch(_){}
+  if(e.el){ try{ e.el.pause(); e.el.srcObject = null; }catch(_){} }
+  rewire();
+  if(announce) announceCallers();
+}
+async function joinCall(){
+  if(inCall) return;
+  if(!connected()){ toast('まだ接続できていません'); return; }
+  if(!micOk()) return;
+  if(role === 'host') ensureCtx();   // start the audio engine inside the tap
+  let stream;
+  try{ stream = await navigator.mediaDevices.getUserMedia({ audio:{ echoCancellation:true, noiseSuppression:true, autoGainControl:true } }); }
+  catch(e){ micError(e); return; }
+  if(!connected() || inCall){ stream.getTracks().forEach(t => t.stop()); if(!inCall) toast('接続が切れたため通話に参加できませんでした'); return; }
+  myMic = stream; muted = false; inCall = true;
+  if(role === 'host'){
+    ensureCtx();
+    hostSrc = actx.createMediaStreamSource(stream);
+    hostOut.gain.value = 1;
+    rewire(); announceCallers();
+  } else {
+    const call = peer && peer.call(hostId, stream);
+    if(!call){ leaveCall(false); toast('通話を始められませんでした'); return; }
+    myCall = call;
+    call.on('stream', rs => {
+      if(myCall !== call) return;
+      if(!remoteEl){ remoteEl = new Audio(); remoteEl.autoplay = true; }
+      remoteEl.srcObject = rs;
+      remoteEl.play().catch(() => toast('音声が再生できません。画面をタップしてください'));
+    });
+    const gone = () => { if(myCall === call) leaveCall(true); };
+    call.on('close', gone); call.on('error', gone);
+  }
+  updateCallUi();
+}
+function leaveCall(lost){
+  if(!inCall && !myMic) return;
+  inCall = false; muted = false;
+  if(myCall){ const c = myCall; myCall = null; try{ c.close(); }catch(e){} }
+  if(myMic){ myMic.getTracks().forEach(t => t.stop()); myMic = null; }
+  if(remoteEl){ try{ remoteEl.pause(); remoteEl.srcObject = null; }catch(e){} remoteEl = null; }
+  if(hostSrc){
+    try{ hostSrc.disconnect(); }catch(e){}
+    hostSrc = null;
+    if(hostOut) hostOut.gain.value = 0;
+    rewire();
+    if(role === 'host') announceCallers();
+  }
+  updateCallUi();
+  if(lost) localSys('通話が切れました');
+}
+function resetCall(){
+  const was = inCall;
+  leaveCall(false);
+  callIn.forEach((v, id) => dropCaller(id, false));
+  if(actx){ try{ actx.close(); }catch(e){} actx = null; hostOut = null; }
+  renderCallers([]);
+  if(rec) stopRec(true);
+  if(was && !leaving) localSys('通話が切れました');
 }
 
 /* ---------- avatar picker ---------- */
@@ -490,6 +744,16 @@ $('composer').addEventListener('submit', e => { e.preventDefault(); send(); });
 $('attach').onclick = () => $('file').click();
 $('file').addEventListener('change', e => { const f = e.target.files[0]; e.target.value = ''; sendImage(f); });
 $('viewer').onclick = () => { $('viewer').hidden = true; };
+$('rec').onclick = () => { if(rec) stopRec(false); else startRec(); };
+$('recCancel').onclick = () => stopRec(true);
+$('callBtn').onclick = () => { if(inCall) leaveCall(false); else joinCall(); };
+$('muteBtn').onclick = () => {
+  if(!myMic) return;
+  muted = !muted;
+  myMic.getAudioTracks().forEach(t => { t.enabled = !muted; });
+  updateCallUi();
+};
+document.addEventListener('click', () => { if(actx && actx.state === 'suspended') actx.resume().catch(() => {}); });
 let lastTyping = 0;
 $('text').addEventListener('input', () => {
   if(!$('text').value) return;
