@@ -125,6 +125,7 @@ form#composer button{background:var(--accent);color:var(--on-accent);border:0;bo
   </div>
   <button class="btn primary" id="enter" type="button">入室する</button>
   <p class="note">同じ合言葉を入れた人どうしがつながります。最初に入った人が部屋の中継役になり、その人が抜けると残った人から自動で引き継ぎます。メッセージはどのサーバーにも保存されず、履歴はこの端末にだけ残ります。</p>
+  <p class="note" id="ver"></p>
 </section>
 
 <section id="chat" hidden>
@@ -150,6 +151,7 @@ form#composer button{background:var(--accent);color:var(--on-accent);border:0;bo
 
 <script>
 const PREFIX = 'hisohiso-v1-';
+const VERSION = '12/09-6';
 const $ = id => document.getElementById(id);
 let peer = null, role = null, hostConn = null, hostId = '', room = '';
 let leaving = false, retryTimer = null;
@@ -207,6 +209,7 @@ function addEl(m){
   if(stick || m.fid === me.id) log.scrollTop = log.scrollHeight;
 }
 function show(m){
+  if((m.t === 'msg' || m.t === 'img') && typeof m.mid === 'string' && !firstTime(seenMids, m.mid)) return;
   if(m.t === 'msg' || m.t === 'img') clearTyper(m.fid);
   addEl(m);
   if(m.t === 'msg'){
@@ -228,6 +231,18 @@ function typingFrom(fid){
 }
 function clearTyper(fid){ if(typers.has(fid)){ clearTimeout(typers.get(fid)); typers.delete(fid); updateTyping(); } }
 function clearAllTypers(){ typers.forEach(t => clearTimeout(t)); typers.clear(); updateTyping(); }
+/* duplicate guard: every message carries an id, repeats are dropped on the host and on every screen */
+const seenMids = new Set();   // ids already shown on this screen
+const seenIn = new Set();     // host only: ids already accepted from guests
+function newMid(){ return Math.random().toString(36).slice(2, 10) + Date.now().toString(36); }
+function firstTime(set, key){
+  if(set.has(key)) return false;
+  set.add(key);
+  if(set.size > 400) set.delete(set.values().next().value);
+  return true;
+}
+function isDupIn(peerId, mid){ return typeof mid === 'string' && !firstTime(seenIn, peerId + ':' + mid.slice(0, 40)); }
+function midOf(mid){ return typeof mid === 'string' && mid ? mid.slice(0, 40) : newMid(); }
 function localSys(text){ addEl({ t:'sys', text, ts:Date.now() }); }
 function renderMembers(list){ $('members').textContent = '参加中 ' + list.length + '人: ' + list.join('、'); }
 
@@ -280,14 +295,15 @@ function becomeHost(p){
         emit({ t:'sys', text: members.get(c.peer) + ' が入室しました', ts: Date.now() });
         sendRoster();
       } else if(d.t === 'img' && members.has(c.peer)){
-        if(!okImg(d.data)) return;
-        emit({ t:'img', fid:c.peer, from:members.get(c.peer), av:avatars.get(c.peer), data:d.data, ts:Date.now() });
+        if(!okImg(d.data) || isDupIn(c.peer, d.mid)) return;
+        emit({ t:'img', mid:midOf(d.mid), fid:c.peer, from:members.get(c.peer), av:avatars.get(c.peer), data:d.data, ts:Date.now() });
       } else if(d.t === 'typing' && members.has(c.peer)){
         typingFrom(c.peer);
         conns.forEach(o => { if(o.open && o.peer !== c.peer) o.send({ t:'typing', fid:c.peer }); });
       } else if(d.t === 'msg' && members.has(c.peer)){
         const text = clean(d.text, 2000); if(!text) return;
-        emit({ t:'msg', fid:c.peer, from:members.get(c.peer), av:avatars.get(c.peer), text, ts:Date.now() });
+        if(isDupIn(c.peer, d.mid)) return;
+        emit({ t:'msg', mid:midOf(d.mid), fid:c.peer, from:members.get(c.peer), av:avatars.get(c.peer), text, ts:Date.now() });
       }
     });
     c.on('close', () => {
@@ -309,6 +325,8 @@ function joinAsGuest(){
   });
   p.on('open', id => {
     if(peer !== p) return;
+    if(p._joined) return;   // 'open' can fire again; connect to the host only once
+    p._joined = true;
     me.id = id;
     const c = p.connect(hostId, { reliable:true });
     retryTimer = setTimeout(() => { if(peer === p && !hostConn){ retryLater(); } }, 12000);
@@ -447,14 +465,14 @@ async function sendImage(file){
   let data;
   try{ data = await shrink(file); }catch(e){ toast('この画像は読み込めませんでした'); return; }
   if(!okImg(data)){ toast('画像が大きすぎて送れません'); return; }
-  if(role === 'host') emit({ t:'img', fid:me.id, from:me.name, av:me.av, data, ts:Date.now() });
-  else if(hostConn && hostConn.open) hostConn.send({ t:'img', data });
+  if(role === 'host') emit({ t:'img', mid:newMid(), fid:me.id, from:me.name, av:me.av, data, ts:Date.now() });
+  else if(hostConn && hostConn.open) hostConn.send({ t:'img', mid:newMid(), data });
 }
 function send(){
   const text = clean($('text').value, 2000);
   if(!text) return;
-  if(role === 'host') emit({ t:'msg', fid:me.id, from:me.name, av:me.av, text, ts:Date.now() });
-  else if(role === 'guest' && hostConn && hostConn.open) hostConn.send({ t:'msg', text });
+  if(role === 'host') emit({ t:'msg', mid:newMid(), fid:me.id, from:me.name, av:me.av, text, ts:Date.now() });
+  else if(role === 'guest' && hostConn && hostConn.open) hostConn.send({ t:'msg', mid:newMid(), text });
   else { toast('まだ接続できていません'); return; }
   $('text').value = '';
 }
@@ -488,6 +506,7 @@ $('copy').onclick = async () => {
 addEventListener('pagehide', () => { leaving = true; try{ if(peer) peer.destroy(); }catch(e){} });
 
 (function init(){
+  $('ver').textContent = 'バージョン ' + VERSION;
   const n = store('hisohiso-name'); if(n) $('name').value = n;
   try{
     const a = JSON.parse(store('hisohiso-av') || 'null');
