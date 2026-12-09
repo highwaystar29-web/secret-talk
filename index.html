@@ -63,6 +63,12 @@ header .grow{flex:1}
 .msg.mine{align-self:flex-end;align-items:flex-end}
 .msg.mine .bubble{background:var(--accent);color:var(--on-accent);border-radius:14px 14px 4px 14px}
 .sys{align-self:center;font-size:.76rem;color:var(--muted);text-align:center;overflow-wrap:anywhere}
+#typing{font-size:.8rem;color:var(--muted);padding:2px 4px 6px}
+.bubble.imgb{padding:4px}
+.bubble img{display:block;max-width:100%;max-height:260px;border-radius:10px;cursor:zoom-in}
+#viewer{position:fixed;inset:0;background:rgba(0,0,0,.88);display:flex;align-items:center;justify-content:center;padding:16px;z-index:50;cursor:zoom-out}
+#viewer img{max-width:100%;max-height:100%;object-fit:contain}
+form#composer button.attach{background:var(--surface);color:var(--fg);border:1px solid var(--line);padding:0 14px;font-weight:400}
 form#composer{display:flex;gap:8px;padding:10px 0 12px;border-top:1px solid var(--line)}
 form#composer input{flex:1;min-width:0;background:var(--surface);border:1px solid var(--line);border-radius:22px;padding:11px 16px}
 form#composer button{background:var(--accent);color:var(--on-accent);border:0;border-radius:22px;padding:0 20px;font-weight:700}
@@ -100,12 +106,16 @@ form#composer button{background:var(--accent);color:var(--on-accent);border:0;bo
   </header>
   <div id="members"></div>
   <div id="log" aria-live="polite"></div>
+  <div id="typing" hidden>入力中…</div>
   <form id="composer" autocomplete="off">
+    <button type="button" class="attach" id="attach" aria-label="画像を送る">画像</button>
     <input id="text" maxlength="2000" placeholder="メッセージを入力" aria-label="メッセージ">
     <button type="submit">送信</button>
   </form>
 </section>
 <div id="toast" hidden></div>
+<input id="file" type="file" accept="image/*" hidden>
+<div id="viewer" hidden><img alt="拡大画像"></div>
 
 <script>
 const PREFIX = 'hisohiso-v1-';
@@ -134,13 +144,21 @@ function addEl(m){
     const who = document.createElement('div'); who.className = 'who';
     const d = new Date(m.ts);
     who.textContent = (mine ? '' : m.from + ' ・ ') + String(d.getHours()).padStart(2,'0') + ':' + String(d.getMinutes()).padStart(2,'0');
-    const b = document.createElement('div'); b.className = 'bubble'; b.textContent = m.text;
+    const b = document.createElement('div'); b.className = 'bubble';
+    if(m.t === 'img'){
+      b.classList.add('imgb');
+      const im = document.createElement('img'); im.alt = '画像'; im.src = m.data;
+      im.onload = () => { if(stick || mine) log.scrollTop = log.scrollHeight; };
+      im.onclick = () => openViewer(m.data);
+      b.appendChild(im);
+    } else b.textContent = m.text;
     el.append(who, b);
   }
   log.appendChild(el);
   if(stick || m.fid === me.id) log.scrollTop = log.scrollHeight;
 }
 function show(m){
+  if(m.t === 'msg' || m.t === 'img') clearTyper(m.fid);
   addEl(m);
   if(m.t === 'msg'){
     try{
@@ -150,6 +168,16 @@ function show(m){
     }catch(e){}
   }
 }
+const typers = new Map();     // peerId -> timeout (who is typing right now)
+function updateTyping(){ $('typing').hidden = typers.size === 0; }
+function typingFrom(fid){
+  if(fid === me.id) return;
+  clearTimeout(typers.get(fid));
+  typers.set(fid, setTimeout(() => { typers.delete(fid); updateTyping(); }, 4000));
+  updateTyping();
+}
+function clearTyper(fid){ if(typers.has(fid)){ clearTimeout(typers.get(fid)); typers.delete(fid); updateTyping(); } }
+function clearAllTypers(){ typers.forEach(t => clearTimeout(t)); typers.clear(); updateTyping(); }
 function localSys(text){ addEl({ t:'sys', text, ts:Date.now() }); }
 function renderMembers(list){ $('members').textContent = '参加中 ' + list.length + '人: ' + list.join('、'); }
 
@@ -157,7 +185,7 @@ function renderMembers(list){ $('members').textContent = '参加中 ' + list.len
 function teardown(){
   clearTimeout(retryTimer);
   const old = peer; peer = null;
-  hostConn = null; role = null; conns.clear(); members.clear();
+  hostConn = null; role = null; conns.clear(); members.clear(); clearAllTypers();
   if(old){ try{ old.destroy(); }catch(e){} }
 }
 function start(){
@@ -198,6 +226,12 @@ function becomeHost(p){
         members.set(c.peer, clean(d.name, 20) || '名無し');
         emit({ t:'sys', text: members.get(c.peer) + ' が入室しました', ts: Date.now() });
         sendRoster();
+      } else if(d.t === 'img' && members.has(c.peer)){
+        if(!okImg(d.data)) return;
+        emit({ t:'img', fid:c.peer, from:members.get(c.peer), data:d.data, ts:Date.now() });
+      } else if(d.t === 'typing' && members.has(c.peer)){
+        typingFrom(c.peer);
+        conns.forEach(o => { if(o.open && o.peer !== c.peer) o.send({ t:'typing', fid:c.peer }); });
       } else if(d.t === 'msg' && members.has(c.peer)){
         const text = clean(d.text, 2000); if(!text) return;
         emit({ t:'msg', fid:c.peer, from:members.get(c.peer), text, ts:Date.now() });
@@ -206,7 +240,7 @@ function becomeHost(p){
     c.on('close', () => {
       if(!members.has(c.peer)) return;
       const n = members.get(c.peer);
-      members.delete(c.peer); conns.delete(c.peer);
+      members.delete(c.peer); conns.delete(c.peer); clearTyper(c.peer);
       emit({ t:'sys', text: n + ' が退室しました', ts: Date.now() });
       sendRoster();
     });
@@ -235,6 +269,8 @@ function joinAsGuest(){
     c.on('data', d => {
       if(!d || typeof d !== 'object') return;
       if(d.t === 'roster' && Array.isArray(d.list)) renderMembers(d.list.map(x => clean(x, 20)));
+      else if(d.t === 'typing' && d.fid) typingFrom(d.fid);
+      else if(d.t === 'img' && okImg(d.data)) show(d);
       else if(d.t === 'msg' || d.t === 'sys') show(d);
     });
     c.on('close', () => { if(peer === p && hostConn === c) hostLost(); });
@@ -274,6 +310,40 @@ function leave(){
   $('chat').hidden = true; $('setup').hidden = false;
   try{ history.replaceState(null, '', location.pathname + location.search); }catch(e){}
 }
+function okImg(s){ return typeof s === 'string' && s.length < 1500000 && s.startsWith('data:image/jpeg;base64,'); }
+function openViewer(src){ $('viewer').querySelector('img').src = src; $('viewer').hidden = false; }
+function shrink(file){
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      const steps = [[1000, .75], [800, .6], [600, .5], [420, .45]];
+      for(const [max, q] of steps){
+        const r = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
+        const c = document.createElement('canvas');
+        c.width = Math.max(1, Math.round(img.naturalWidth * r));
+        c.height = Math.max(1, Math.round(img.naturalHeight * r));
+        const g = c.getContext('2d');
+        g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+        g.drawImage(img, 0, 0, c.width, c.height);
+        const data = c.toDataURL('image/jpeg', q);
+        if(data.length < 450000 || max === 420) return resolve(data);
+      }
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('load')); };
+    img.src = url;
+  });
+}
+async function sendImage(file){
+  if(!file || !/^image\//.test(file.type)){ toast('画像を選んでください'); return; }
+  if(role !== 'host' && !(role === 'guest' && hostConn && hostConn.open)){ toast('まだ接続できていません'); return; }
+  let data;
+  try{ data = await shrink(file); }catch(e){ toast('この画像は読み込めませんでした'); return; }
+  if(!okImg(data)){ toast('画像が大きすぎて送れません'); return; }
+  if(role === 'host') emit({ t:'img', fid:me.id, from:me.name, data, ts:Date.now() });
+  else if(hostConn && hostConn.open) hostConn.send({ t:'img', data });
+}
 function send(){
   const text = clean($('text').value, 2000);
   if(!text) return;
@@ -293,6 +363,16 @@ $('room').addEventListener('keydown', e => { if(e.key === 'Enter') enter(); });
 $('name').addEventListener('keydown', e => { if(e.key === 'Enter') $('room').focus(); });
 $('leave').onclick = leave;
 $('composer').addEventListener('submit', e => { e.preventDefault(); send(); });
+$('attach').onclick = () => $('file').click();
+$('file').addEventListener('change', e => { const f = e.target.files[0]; e.target.value = ''; sendImage(f); });
+$('viewer').onclick = () => { $('viewer').hidden = true; };
+let lastTyping = 0;
+$('text').addEventListener('input', () => {
+  if(!$('text').value) return;
+  const now = Date.now(); if(now - lastTyping < 2000) return; lastTyping = now;
+  if(role === 'host') broadcast({ t:'typing', fid:me.id });
+  else if(role === 'guest' && hostConn && hostConn.open) hostConn.send({ t:'typing' });
+});
 $('status').onclick = () => { if($('status').classList.contains('err')) start(); };
 $('copy').onclick = async () => {
   const url = location.href.split('#')[0] + '#' + room;
