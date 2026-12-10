@@ -59,6 +59,7 @@ header .room{font-weight:700;letter-spacing:.04em;min-width:0;overflow:hidden;te
 header .grow{flex:1}
 .chip{font-size:.75rem;padding:2px 10px;border-radius:99px;border:1px solid var(--line);color:var(--muted);background:var(--surface)}
 .chip.ok{color:var(--ok)} .chip.wait{color:var(--warn)} .chip.err{color:var(--err);cursor:pointer}
+#hint{font-size:.8rem;color:var(--warn);padding:6px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere;line-height:1.5}
 #members{font-size:.8rem;color:var(--muted);padding:6px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
 #log{flex:1;min-height:0;overflow-y:auto;padding:14px 0;display:flex;flex-direction:column;gap:10px}
 .msg{max-width:88%;display:flex;gap:8px;align-items:flex-end}
@@ -157,6 +158,7 @@ form#composer button{background:var(--accent);color:var(--on-accent);border:0;bo
     <button class="btn" id="copy" type="button">招待リンク</button>
     <button class="btn" id="leave" type="button">退室</button>
   </header>
+  <div id="hint" hidden></div>
   <div id="members"></div>
   <div id="callbar">
     <button class="btn" id="callBtn" type="button">通話に参加</button>
@@ -184,7 +186,7 @@ form#composer button{background:var(--accent);color:var(--on-accent);border:0;bo
 
 <script>
 const PREFIX = 'hisohiso-v1-';
-const VERSION = '12/10-2';
+const VERSION = '12/10-3';
 const $ = id => document.getElementById(id);
 let peer = null, role = null, hostConn = null, hostId = '', room = '';
 let leaving = false, retryTimer = null;
@@ -286,8 +288,12 @@ function localSys(text){ addEl({ t:'sys', text, ts:Date.now() }); }
 function renderMembers(list){ $('members').textContent = '参加中 ' + list.length + '人: ' + list.join('、'); }
 
 /* ---------- networking ---------- */
+let signalTimer = null, p2pTimer = null;
+const HINT_SIGNAL = '取り次ぎサービス(PeerJS)に届いていません。この回線が通信を止めている可能性があります。モバイル回線やテザリングに切り替えて、入り直してください。';
+const HINT_P2P = '相手との直接接続ができていません。このWi-Fiが端末どうしの通信を制限している可能性があります。モバイル回線やテザリングを試してください。';
+function setHint(t){ $('hint').textContent = t || ''; $('hint').hidden = !t; }
 function teardown(){
-  clearTimeout(retryTimer);
+  clearTimeout(retryTimer); clearTimeout(signalTimer); clearTimeout(p2pTimer);
   resetCall();
   abortAllIncoming();
   const old = peer; peer = null;
@@ -297,19 +303,22 @@ function teardown(){
 function start(){
   teardown();
   if(leaving) return;
-  setStatus('接続中…', 'wait');
+  setStatus('取り次ぎサービスに接続中…', 'wait');
   const p = new Peer(hostId);
   peer = p;
-  p.on('open', () => { if(peer === p) becomeHost(p); });
+  signalTimer = setTimeout(() => { if(peer === p && !role) setHint(HINT_SIGNAL); }, 10000);
+  p.on('open', () => { if(peer === p){ clearTimeout(signalTimer); becomeHost(p); } });
   p.on('error', e => {
     if(peer !== p) return;
-    if(e.type === 'unavailable-id'){ try{ p.destroy(); }catch(_){} peer = null; joinAsGuest(); }
+    if(e.type === 'unavailable-id'){ clearTimeout(signalTimer); try{ p.destroy(); }catch(_){} peer = null; joinAsGuest(); }
     else fail(e);
   });
 }
 function fail(e){
+  clearTimeout(signalTimer);
   const net = ['network','server-error','socket-error','socket-closed','browser-incompatible'].includes(e.type);
-  setStatus(net ? '通信サービスに接続できません(タップで再試行)' : 'エラー: ' + e.type + '(タップで再試行)', 'err');
+  setStatus(net ? '取り次ぎサービスに接続できません(タップで再試行)' : 'エラー: ' + e.type + '(タップで再試行)', 'err');
+  if(net) setHint(HINT_SIGNAL);
 }
 function broadcast(m){ conns.forEach(c => { if(c.open) c.send(m); }); }
 function emit(m){ broadcast(m); show(m); }
@@ -324,7 +333,7 @@ function becomeHost(p){
   role = 'host'; me.id = p.id;
   members.clear(); members.set(p.id, me.name);
   renderMembers([me.name]);
-  setStatus('接続中(あなたが中継役)', 'ok');
+  setStatus('接続中(あなたが中継役)', 'ok'); setHint('');
   p.on('disconnected', () => { try{ p.reconnect(); }catch(e){} });
   p.on('call', onHostCall);
   p.on('connection', c => {
@@ -387,14 +396,18 @@ function joinAsGuest(){
     if(p._joined) return;   // 'open' can fire again; connect to the host only once
     p._joined = true;
     me.id = id;
+    setStatus('部屋の主に接続中…', 'wait');
     const c = p.connect(hostId, { reliable:true });
     retryTimer = setTimeout(() => { if(peer === p && !hostConn){ retryLater(); } }, 12000);
+    p2pTimer = setTimeout(() => { if(peer === p && !hostConn) setHint(HINT_P2P); }, 6000);
+    const pc = c.peerConnection;
+    if(pc) pc.addEventListener('iceconnectionstatechange', () => { if(peer === p && !hostConn && pc.iceConnectionState === 'failed') setHint(HINT_P2P); });
     c.on('open', () => {
       if(peer !== p) return;
-      clearTimeout(retryTimer);
+      clearTimeout(retryTimer); clearTimeout(p2pTimer);
       hostConn = c; role = 'guest';
       c.send({ t:'hello', name: me.name, av: me.av });
-      setStatus('接続中', 'ok');
+      setStatus('接続中', 'ok'); setHint('');
     });
     c.on('data', d => {
       if(!d || typeof d !== 'object') return;
@@ -814,7 +827,7 @@ function enter(){
   const r = cleanRoom($('room').value);
   if(!name){ toast('ニックネームを入れてください'); $('name').focus(); return; }
   if(r.length < 3){ toast('合言葉は英数字3文字以上にしてください'); $('room').focus(); return; }
-  me.name = name; me.av = currentAv(); room = r; hostId = PREFIX + r; leaving = false;
+  me.name = name; me.av = currentAv(); room = r; hostId = PREFIX + r; leaving = false; setHint('');
   store('hisohiso-name', name);
   try{ history.replaceState(null, '', '#' + r); }catch(e){}
   $('setup').hidden = true; $('chat').hidden = false;
@@ -826,7 +839,7 @@ function enter(){
   $('text').focus();
 }
 function leave(){
-  leaving = true; teardown(); freeFiles();
+  leaving = true; teardown(); freeFiles(); setHint('');
   $('chat').hidden = true; $('setup').hidden = false;
   try{ history.replaceState(null, '', location.pathname + location.search); }catch(e){}
 }
