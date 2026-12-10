@@ -92,6 +92,16 @@ header .grow{flex:1}
 .vbar i{display:block;height:100%;width:0;background:currentColor}
 .vtime{font-size:.75rem;font-variant-numeric:tabular-nums;white-space:nowrap}
 form#composer button.attach.on{background:var(--err);color:#fff;border-color:var(--err)}
+form#composer{position:relative}
+#attachMenu{position:absolute;left:0;bottom:calc(100% + 6px);background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:6px;display:flex;flex-direction:column;gap:2px;z-index:5;box-shadow:0 6px 20px rgba(0,0,0,.18)}
+form#composer #attachMenu button{background:transparent;color:var(--fg);border:0;border-radius:8px;padding:10px 16px;font-weight:400;text-align:left;white-space:nowrap}
+form#composer #attachMenu button:hover{background:var(--other)}
+.file{display:flex;flex-direction:column;gap:6px;min-width:190px;max-width:100%}
+.file .fname{font-weight:700;overflow-wrap:anywhere;font-size:.9rem;line-height:1.4}
+.file .fmeta{font-size:.75rem;opacity:.85;font-variant-numeric:tabular-nums}
+.file .fbar{height:4px;border-radius:2px;background:rgba(127,127,127,.35);overflow:hidden}
+.file .fbar i{display:block;height:100%;width:0;background:currentColor}
+.file a.fsave{align-self:flex-start;border:1.5px solid currentColor;border-radius:8px;padding:6px 14px;color:inherit;text-decoration:none;font-weight:700;font-size:.85rem}
 #viewer{position:fixed;inset:0;background:rgba(0,0,0,.88);display:flex;align-items:center;justify-content:center;padding:16px;z-index:50;cursor:zoom-out}
 #viewer img{max-width:100%;max-height:100%;object-fit:contain}
 form#composer button.attach{background:var(--surface);color:var(--fg);border:1px solid var(--line);padding:0 14px;font-weight:400}
@@ -106,7 +116,7 @@ form#composer button{background:var(--accent);color:var(--on-accent);border:0;bo
 
 <section id="setup">
   <h1>シークレットトーク</h1>
-  <p class="lead">サーバーを持たない、部屋の合言葉を知っている人だけのチャット。文字・画像・音声が送れます。</p>
+  <p class="lead">サーバーを持たない、部屋の合言葉を知っている人だけのチャット。文字・画像・音声・ファイルが送れます。</p>
   <div class="field">
     <label for="name">ニックネーム</label>
     <input id="name" maxlength="20" autocomplete="nickname" placeholder="好きな名前を入力">
@@ -156,7 +166,11 @@ form#composer button{background:var(--accent);color:var(--on-accent);border:0;bo
   <div id="log" aria-live="polite"></div>
   <div id="typing" hidden>入力中…</div>
   <form id="composer" autocomplete="off">
-    <button type="button" class="attach" id="attach" aria-label="画像を送る">画像</button>
+    <div id="attachMenu" hidden>
+      <button type="button" id="pickImg">画像を送る</button>
+      <button type="button" id="pickFile">ファイルを送る</button>
+    </div>
+    <button type="button" class="attach" id="attach" aria-label="画像・ファイルを送る" aria-haspopup="true">＋</button>
     <button type="button" class="attach" id="rec" aria-label="ボイスメッセージを録音">録音</button>
     <button type="button" class="attach" id="recCancel" aria-label="録音をやめる" hidden>×</button>
     <input id="text" maxlength="2000" placeholder="メッセージを入力" aria-label="メッセージ">
@@ -165,11 +179,12 @@ form#composer button{background:var(--accent);color:var(--on-accent);border:0;bo
 </section>
 <div id="toast" hidden></div>
 <input id="file" type="file" accept="image/*" hidden>
+<input id="anyFile" type="file" hidden>
 <div id="viewer" hidden><img alt="拡大画像"></div>
 
 <script>
 const PREFIX = 'hisohiso-v1-';
-const VERSION = '12/10-1';
+const VERSION = '12/10-2';
 const $ = id => document.getElementById(id);
 let peer = null, role = null, hostConn = null, hostId = '', room = '';
 let leaving = false, retryTimer = null;
@@ -219,6 +234,8 @@ function addEl(m){
       im.onload = () => { if(stick || mine) log.scrollTop = log.scrollHeight; };
       im.onclick = () => openViewer(m.data);
       b.appendChild(im);
+    } else if(m.t === 'file'){
+      b.appendChild(fileCard(m, mine));
     } else if(m.t === 'aud'){
       b.appendChild(audioPlayer(m.data, m.dur));
     } else b.textContent = m.text;
@@ -229,9 +246,10 @@ function addEl(m){
   if(stick || m.fid === me.id) log.scrollTop = log.scrollHeight;
 }
 function show(m){
-  const chat = m.t === 'msg' || m.t === 'img' || m.t === 'aud';
+  const chat = m.t === 'msg' || m.t === 'img' || m.t === 'aud' || m.t === 'file';
   if(chat && typeof m.mid === 'string' && !firstTime(seenMids, m.mid)) return;
   if(chat) clearTyper(m.fid);
+  if(m.t === 'file' && m.fid !== me.id) registerIncoming(m);
   addEl(m);
   if(m.t === 'msg'){
     try{
@@ -271,6 +289,7 @@ function renderMembers(list){ $('members').textContent = '参加中 ' + list.len
 function teardown(){
   clearTimeout(retryTimer);
   resetCall();
+  abortAllIncoming();
   const old = peer; peer = null;
   hostConn = null; role = null; conns.clear(); members.clear(); avatars.clear(); clearAllTypers();
   if(old){ try{ old.destroy(); }catch(e){} }
@@ -318,6 +337,17 @@ function becomeHost(p){
         emit({ t:'sys', text: members.get(c.peer) + ' が入室しました', ts: Date.now() });
         sendRoster();
         announceCallers();
+      } else if(d.t === 'file' && members.has(c.peer)){
+        const size = Math.floor(Number(d.size));
+        if(typeof d.mid !== 'string' || !d.mid || !(size > 0 && size <= FILE_MAX) || Number(d.n) !== Math.ceil(size / FCH)) return;
+        const key = c.peer + ':' + d.mid.slice(0, 30);
+        if(incoming.has(key) || seenMids.has(key)) return;
+        emit({ t:'file', mid:key, fid:c.peer, from:members.get(c.peer), av:avatars.get(c.peer), name:safeName(d.name), size, mime:safeMime(d.mime), n:Number(d.n), ts:Date.now() });
+      } else if(d.t === 'fc' && members.has(c.peer)){
+        const key = c.peer + ':' + String(d.mid).slice(0, 30);
+        if(!gotChunk(key, d.i, d.d)) return;
+        const out = { t:'fc', mid:key, i:d.i, d:d.d };
+        conns.forEach(o => { if(o.open && o.peer !== c.peer) o.send(out); });
       } else if(d.t === 'aud' && members.has(c.peer)){
         if(!okAud(d.data) || isDupIn(c.peer, d.mid)) return;
         emit({ t:'aud', mid:midOf(d.mid), fid:c.peer, from:members.get(c.peer), av:avatars.get(c.peer), data:d.data, dur:Math.max(1, Math.min(35, Math.round(Number(d.dur) || 1))), ts:Date.now() });
@@ -337,6 +367,7 @@ function becomeHost(p){
       if(!members.has(c.peer)) return;
       const n = members.get(c.peer);
       dropCaller(c.peer);
+      incoming.forEach((inc, mid) => { if(inc.owner === c.peer && !inc.done){ abortIncoming(mid); broadcast({ t:'fx', mid }); } });
       members.delete(c.peer); conns.delete(c.peer); avatars.delete(c.peer); clearTyper(c.peer);
       emit({ t:'sys', text: n + ' が退室しました', ts: Date.now() });
       sendRoster();
@@ -370,6 +401,9 @@ function joinAsGuest(){
       if(d.t === 'roster' && Array.isArray(d.list)) renderMembers(d.list.map(x => clean(x, 20)));
       else if(d.t === 'typing' && d.fid) typingFrom(d.fid);
       else if(d.t === 'callers' && Array.isArray(d.list)) renderCallers(d.list.map(x => clean(x, 20)));
+      else if(d.t === 'file' && okHead(d)) show(d);
+      else if(d.t === 'fc') gotChunk(d.mid, d.i, d.d);
+      else if(d.t === 'fx') abortIncoming(d.mid);
       else if(d.t === 'aud' && okAud(d.data)) show(d);
       else if(d.t === 'img' && okImg(d.data)) show(d);
       else if(d.t === 'msg' || d.t === 'sys') show(d);
@@ -612,6 +646,114 @@ function resetCall(){
   if(was && !leaving) localSys('通話が切れました');
 }
 
+/* ---------- file transfer (split into small pieces, relayed by the host) ---------- */
+const FILE_MAX = 20 * 1024 * 1024, FCH = 16000;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const incoming = new Map();   // transfer id -> { name,size,mime,n,owner,parts,got,bytes,done,url }
+const fileUi = new Map();     // transfer id -> { meta, fill, bar, save, mine, size }
+const progMem = new Map();    // transfer id -> latest progress, applied when the bubble appears
+function fmtSize(b){ return b < 1024 ? b + ' B' : b < 1048576 ? Math.round(b / 1024) + ' KB' : (b / 1048576).toFixed(1) + ' MB'; }
+function safeName(s){ return clean(String(s == null ? '' : s).replace(/[\\\/:*?"<>|\u0000-\u001f]/g, '_'), 120) || 'file'; }
+function safeMime(m){
+  m = String(m || '').toLowerCase();
+  if(m.length > 80 || !/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/.test(m) || /html|xml|svg|javascript/.test(m)) return 'application/octet-stream';
+  return m;
+}
+function okHead(d){
+  const size = Number(d.size);
+  return typeof d.mid === 'string' && d.mid.length > 0 && d.mid.length < 80 && typeof d.name === 'string'
+    && Number.isInteger(size) && size > 0 && size <= FILE_MAX && Number(d.n) === Math.ceil(size / FCH);
+}
+function registerIncoming(m){
+  if(!okHead(m) || incoming.has(m.mid)) return;
+  incoming.set(m.mid, { name:safeName(m.name), size:m.size, mime:safeMime(m.mime), n:m.n, owner:m.fid, parts:[], got:0, bytes:0, done:false, url:null });
+}
+function fileCard(m, mine){
+  const card = document.createElement('div'); card.className = 'file';
+  const nm = document.createElement('div'); nm.className = 'fname'; nm.textContent = safeName(m.name);
+  const meta = document.createElement('div'); meta.className = 'fmeta'; meta.textContent = fmtSize(m.size);
+  const bar = document.createElement('div'); bar.className = 'fbar'; const fill = document.createElement('i'); bar.appendChild(fill);
+  const save = document.createElement('a'); save.className = 'fsave'; save.textContent = '保存'; save.hidden = true; save.target = '_blank'; save.rel = 'noopener';
+  card.append(nm, meta, bar, save);
+  fileUi.set(m.mid, { meta, fill, bar, save, mine, size:m.size });
+  const st = progMem.get(m.mid);
+  if(st) setFileProgress(m.mid, st.frac, st.mine, st.done);
+  const inc = incoming.get(m.mid);
+  if(inc && inc.done) showSave(m.mid);
+  return card;
+}
+function setFileProgress(mid, frac, mine, done){
+  progMem.set(mid, { frac, mine, done:!!done });
+  const ui = fileUi.get(mid); if(!ui) return;
+  if(done){ ui.bar.hidden = true; ui.meta.textContent = fmtSize(ui.size) + (mine ? ' ・ 送信済み' : ' ・ 受信完了'); return; }
+  const pct = Math.min(100, Math.floor(frac * 100));
+  ui.fill.style.width = pct + '%'; ui.bar.hidden = false;
+  ui.meta.textContent = (mine ? '送信中 ' : '受信中 ') + pct + '% ・ ' + fmtSize(ui.size);
+}
+function showSave(mid){
+  const ui = fileUi.get(mid), inc = incoming.get(mid);
+  if(!ui || !inc || !inc.url) return;
+  ui.save.href = inc.url; ui.save.download = inc.name; ui.save.hidden = false;
+}
+function gotChunk(mid, i, buf){
+  const inc = incoming.get(mid); if(!inc || inc.done) return false;
+  i = Number(i);
+  if(!Number.isInteger(i) || i < 0 || i >= inc.n || inc.parts[i]) return false;
+  let u8;
+  if(buf instanceof ArrayBuffer) u8 = new Uint8Array(buf);
+  else if(ArrayBuffer.isView(buf)) u8 = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  else return false;
+  if(u8.byteLength === 0 || u8.byteLength > FCH || inc.bytes + u8.byteLength > inc.size) return false;
+  inc.parts[i] = u8; inc.got++; inc.bytes += u8.byteLength;
+  if(inc.got < inc.n){ if(inc.got % 8 === 0) setFileProgress(mid, inc.bytes / inc.size, false); return true; }
+  if(inc.bytes !== inc.size){ abortIncoming(mid); return false; }
+  inc.url = URL.createObjectURL(new Blob(inc.parts, { type:inc.mime }));
+  inc.parts = null; inc.done = true;
+  setFileProgress(mid, 1, false, true);
+  showSave(mid);
+  return true;
+}
+function abortIncoming(mid){
+  const inc = incoming.get(mid); if(!inc || inc.done) return;
+  incoming.delete(mid); progMem.delete(mid);
+  const ui = fileUi.get(mid);
+  if(ui){ ui.bar.hidden = true; ui.meta.textContent = '中断されました ・ ' + fmtSize(ui.size); }
+}
+function abortAllIncoming(){ [...incoming.keys()].forEach(abortIncoming); }
+function freeFiles(){
+  incoming.forEach(inc => { if(inc.url){ try{ URL.revokeObjectURL(inc.url); }catch(e){} } });
+  incoming.clear(); fileUi.clear(); progMem.clear();
+}
+function sendTargets(){ return role === 'host' ? [...conns.values()] : (hostConn ? [hostConn] : []); }
+function congested(){
+  return sendTargets().some(c => {
+    const dc = c.dataChannel || c._dc;
+    return (dc && dc.bufferedAmount > 1000000) || (c.bufferSize || 0) > 40;
+  });
+}
+async function sendFile(file){
+  if(!file) return;
+  if(!connected()){ toast('まだ接続できていません'); return; }
+  if(file.size === 0){ toast('中身のないファイルは送れません'); return; }
+  if(file.size > FILE_MAX){ toast('20MBを超えるファイルは送れません(' + fmtSize(file.size) + ')'); return; }
+  const tid = newMid(), key = me.id + ':' + tid;
+  const name = safeName(file.name), mime = safeMime(file.type), size = file.size, n = Math.ceil(size / FCH);
+  if(role === 'host') emit({ t:'file', mid:key, fid:me.id, from:me.name, av:me.av, name, size, mime, n, ts:Date.now() });
+  else hostConn.send({ t:'file', mid:tid, name, size, mime, n });
+  setFileProgress(key, 0, true);
+  for(let i = 0; i < n; i++){
+    let buf;
+    try{ buf = await file.slice(i * FCH, Math.min(size, (i + 1) * FCH)).arrayBuffer(); }
+    catch(e){ toast('ファイルを読み込めませんでした'); return; }
+    while(connected() && congested()) await sleep(30);
+    if(!connected()){ const ui = fileUi.get(key); if(ui){ ui.bar.hidden = true; ui.meta.textContent = '中断されました ・ ' + fmtSize(size); } progMem.delete(key); return; }
+    if(role === 'host') broadcast({ t:'fc', mid:key, i, d:buf });
+    else hostConn.send({ t:'fc', mid:tid, i, d:buf });
+    if(i % 8 === 0) setFileProgress(key, (i + 1) / n, true);
+  }
+  setFileProgress(key, 1, true, true);
+}
+
 /* ---------- avatar picker ---------- */
 const EMOJIS = ['🦊','🐻','🐱','🐶','🐼','🐸','🦉','🐧','🌙','⭐','🔥','🍀'];
 const COLORS = ['#e57373','#f0a35a','#e6c84f','#6bbf7a','#4fb3c8','#6f8fe0','#a07be0','#d97bb3'];
@@ -684,7 +826,7 @@ function enter(){
   $('text').focus();
 }
 function leave(){
-  leaving = true; teardown();
+  leaving = true; teardown(); freeFiles();
   $('chat').hidden = true; $('setup').hidden = false;
   try{ history.replaceState(null, '', location.pathname + location.search); }catch(e){}
 }
@@ -741,7 +883,12 @@ $('room').addEventListener('keydown', e => { if(e.key === 'Enter') enter(); });
 $('name').addEventListener('keydown', e => { if(e.key === 'Enter') $('room').focus(); });
 $('leave').onclick = leave;
 $('composer').addEventListener('submit', e => { e.preventDefault(); send(); });
-$('attach').onclick = () => $('file').click();
+function closeAttach(){ $('attachMenu').hidden = true; }
+$('attach').onclick = e => { e.stopPropagation(); $('attachMenu').hidden = !$('attachMenu').hidden; };
+$('pickImg').onclick = () => { closeAttach(); $('file').click(); };
+$('pickFile').onclick = () => { closeAttach(); $('anyFile').click(); };
+$('anyFile').addEventListener('change', e => { const f = e.target.files[0]; e.target.value = ''; sendFile(f); });
+document.addEventListener('click', closeAttach);
 $('file').addEventListener('change', e => { const f = e.target.files[0]; e.target.value = ''; sendImage(f); });
 $('viewer').onclick = () => { $('viewer').hidden = true; };
 $('rec').onclick = () => { if(rec) stopRec(false); else startRec(); };
